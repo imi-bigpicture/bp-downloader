@@ -48,6 +48,10 @@ DEFAULTS: dict[str, str] = {
     # Stop this many hours before the download token expires, between calls rather than in
     # the middle of a batch. A new token needs a manual login with MFA.
     "TOKEN_MARGIN_HOURS": "6",
+    # API v2 answers `401 Visa validation failed` while LS-AAI takes over 10 s to confirm the
+    # user's visas; it clears by itself. The run waits such a spell out, up to this long,
+    # then stops (exit 3) rather than wait for days.
+    "AUTH_WAIT_MAX_HOURS": "12",
 }
 
 # Settings with no default: they name this site's own files and folders.
@@ -93,6 +97,7 @@ class Config:
     min_free_bytes: int
     export_csv: Path | None
     token_margin_hours: float
+    auth_wait_max_hours: float
 
     def __repr__(self) -> str:  # keep the passphrase out of tracebacks and logs
         return f"Config(datasets_root={self.datasets_root}, status_db={self.status_db})"
@@ -240,4 +245,5 @@ def load_config(
         min_free_bytes=int(number("MIN_FREE_GB") * 1e9),
         export_csv=optional_path("EXPORT_CSV"),
         token_margin_hours=number("TOKEN_MARGIN_HOURS"),
+        auth_wait_max_hours=number("AUTH_WAIT_MAX_HOURS"),
     )

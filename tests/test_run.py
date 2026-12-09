@@ -639,6 +639,95 @@ def test_no_space_left_on_device_stops_the_run_without_blaming_the_file(world: W
     assert all(f.failures == 0 for f in world.files(DS).values())
 
 
+VISAS_UNCONFIRMED = "Error: Unauthorized (401): Visa validation failed."
+
+
+def test_a_visa_check_spell_mid_download_is_waited_out_without_blame(world: World) -> None:
+    files = world.remote_dataset(DS, {"IMAGE_a": ["a0", "a1"]})
+    # A spell longer than both limits: today it would abandon the file and fail the dataset.
+    world.fault(
+        "download", path="IMAGES/IMAGE_a/image-level-1.dcm", error=VISAS_UNCONFIRMED, times=6
+    )
+    world.settings["MAX_FILE_FAILURES"] = "2"
+    world.settings["MAX_CONSECUTIVE_FAILURES"] = "3"
+    world.queue(DS)
+
+    assert world.run() == 0
+
+    assert world.on_disk(DS) == files
+    record = world.dataset(DS)
+    assert record.status == "complete"
+    assert all(f.failures == 0 for f in world.files(DS).values())
+
+
+def test_a_call_that_delivers_files_before_a_401_ends_the_spell(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = world.remote_dataset(DS, {"IMAGE_a": ["a0", "a1", "a2"]})
+    # Each call delivers a file, then hits the 401: two short spells, not one long one.
+    for level in (1, 2):
+        world.fault(
+            "download", path=f"IMAGES/IMAGE_a/image-level-{level}.dcm",
+            error=VISAS_UNCONFIRMED, times=1,
+        )
+    world.queue(DS)
+
+    assert world.run() == 0
+
+    assert world.on_disk(DS) == files
+    assert capsys.readouterr().out.count("waiting it out") == 2
+
+
+def test_a_visa_check_spell_while_listing_is_waited_out(world: World) -> None:
+    files = world.remote_dataset(DS, {"IMAGE_a": ["a0"]})
+    # More failed listings than LISTING_ATTEMPTS: today the dataset would be marked failed.
+    world.fault("list", url=PRIMARY, dataset=DS, error=VISAS_UNCONFIRMED, times=5)
+    world.queue(DS)
+
+    assert world.run() == 0
+
+    assert world.on_disk(DS) == files
+    assert world.dataset(DS).status == "complete"
+
+
+def test_a_visa_check_spell_beyond_the_limit_stops_the_run_without_blame(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.remote_dataset(DS, {"IMAGE_a": ["a0"]})
+    world.remote_dataset(DS2, {"IMAGE_b": ["b0"]})
+    world.fault("download", dataset=DS, error=VISAS_UNCONFIRMED, times=99)
+    world.settings["AUTH_WAIT_MAX_HOURS"] = "0"  # any spell is already too long
+    world.queue(DS, DS2)
+
+    assert world.run() == EXIT_FATAL
+
+    out = capsys.readouterr().out
+    assert "Visa validation failed" in out and "AUTH_WAIT_MAX_HOURS" in out
+    assert world.dataset(DS).status == "pending"  # not the dataset's fault
+    assert all(f.failures == 0 for f in world.files(DS).values())
+    assert DS2 not in str(world.calls())  # the run stopped; it did not fail the next one
+    assert world.dataset(DS2).status == "pending"
+
+
+def test_a_token_that_expires_during_a_visa_check_spell_still_stops_the_run_at_once(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.remote_dataset(DS, {"IMAGE_a": ["a0"]})
+    world.fault(
+        "download", path="IMAGES/IMAGE_a/image-level-0.dcm", error=VISAS_UNCONFIRMED, times=99
+    )
+    # The listing, the metadata and two image calls work or hit the spell; then real expiry.
+    world.scenario["expire_token_after_calls"] = 4
+    world.queue(DS)
+
+    assert world.run() == EXIT_FATAL
+
+    assert len(world.calls_to("download")) == 4  # metadata, 2 waited-out 401s, the expiry
+    assert world.dataset(DS).status == "pending"
+    assert all(f.failures == 0 for f in world.files(DS).values())
+    assert last_run(world, capsys)["why"].startswith("token expired")
+
+
 # What some of the older datasets hold in place of every image: an S3 bucket listing.
 BUCKET_LISTING = (
     '<?xml version="1.0"?><ListAllMyBucketsResult>' + " " * 5560 + "</ListAllMyBucketsResult>"

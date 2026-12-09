@@ -207,6 +207,7 @@ them. Every sda-cli failure is now classified (`errors.py`) and handled by kind:
 
 | Kind | Seen as | Reaction |
 |---|---|---|
+| Visas not confirmed | `Unauthorized (401): Visa validation failed` (API v2) | **Wait it out.** The download API asks LS-AAI to confirm the user's visas and gives up after 10 seconds; it answers this 401 then, though the token is fine. Back off and retry the same call, blaming no file and using up no listing attempt or `MAX_CONSECUTIVE_FAILURES`. The wait is run-wide and ends at the first call that gets through. After `AUTH_WAIT_MAX_HOURS` (default 12) the run stops (exit 3), with the dataset back to `pending`. In December 2026 such spells lasted from minutes to hours, and before this each one abandoned files, failed every dataset it reached and ended the run |
 | Token expired | `access token has expired`, HTTP 401 | **Stop the run** (exit 3). The dataset goes back to `pending`, and no file is blamed. Also checked before the run, from the token's `exp` claim. An earlier deployment's run retried an expired token for days, and one morning of listing with an expired token marked dozens of datasets failed that were never lost |
 | Wrong passphrase | `chacha20poly1305: message authentication failed` | Stop the run (exit 3) |
 | Disk full | `no space left on device`, `disk quota exceeded` | Stop the run (exit 3), and blame no file. Retrying would abandon healthy files |

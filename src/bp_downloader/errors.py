@@ -13,6 +13,10 @@ import re
 
 
 class ErrorKind(enum.Enum):
+    AUTH_UNAVAILABLE = "visas not confirmed"
+    """API v2 could not confirm the user's visas in time (LS-AAI took over 10 s): a 401 that
+    clears by itself. The token is fine. Pause the run and wait; blame no file or dataset."""
+
     TOKEN_EXPIRED = "token expired"
     """The download conf no longer works. Stop the run; a person must fetch a new conf."""
 
@@ -42,6 +46,8 @@ class ErrorKind(enum.Enum):
 
 # Most severe first: when an output holds several errors, the first match wins.
 _PATTERNS: list[tuple[ErrorKind, re.Pattern[str]]] = [
+    # Before TOKEN_EXPIRED: it is a 401 too, but one that a wait fixes.
+    (ErrorKind.AUTH_UNAVAILABLE, re.compile(r"Visa validation failed", re.I)),
     (
         ErrorKind.TOKEN_EXPIRED,
         re.compile(r"access token has expired|status 401\b|could not parse token", re.I),
