@@ -12,6 +12,14 @@ CASES = [
     # An expired token can never be fixed by retrying: the whole run must stop.
     ("Error: the provided access token has expired, please renew it", ErrorKind.TOKEN_EXPIRED),
     ("Error: failed to get files, reason: server returned status 401", ErrorKind.TOKEN_EXPIRED),
+    # API v2 (download.bp.nbis.se since 2026-12-07) answers this when LS-AAI takes over 10 s to
+    # confirm the user's visas. The token is fine and the same call works again later: the
+    # run must wait, not stop and not blame a file. Copied from the 2026-12-07/08 runs.
+    (
+        "Error: failed to get files, reason: Unauthorized (401): Visa validation failed.",
+        ErrorKind.AUTH_UNAVAILABLE,
+    ),
+    ("Error: Unauthorized (401): Visa validation failed.", ErrorKind.AUTH_UNAVAILABLE),
     # A wrong passphrase fails every decryption the same way.
     (
         "Error: chacha20poly1305: message authentication failed, file: other-key.sec.pem",

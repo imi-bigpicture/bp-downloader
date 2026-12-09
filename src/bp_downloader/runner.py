@@ -45,6 +45,11 @@ EXIT_INTERRUPTED = 130
 
 FATAL_KINDS = (ErrorKind.TOKEN_EXPIRED, ErrorKind.BAD_PASSPHRASE, ErrorKind.DISK_FULL)
 FATAL_ADVICE = {
+    ErrorKind.AUTH_UNAVAILABLE: (
+        "The server has not confirmed the visas for AUTH_WAIT_MAX_HOURS. The token itself is"
+        " fine: ask the data host (NBIS) whether the download API's visa check is down, then"
+        " start the run again. Datasets resume where they stopped."
+    ),
     ErrorKind.TOKEN_EXPIRED: (
         "Fetch a new s3cmd-download.conf (REMS / LS Login, with MFA), put it at SDA_CONFIG,"
         " and start the run again. Datasets resume where they stopped."
@@ -174,6 +179,8 @@ class Runner:
                 " UTC. Renew the conf to go on after that."
             )
         self.dead: dict[str, str] = {}  # endpoint -> the error that showed it dead
+        self.visa_spell_failures = 0  # failed calls in the current "visas not confirmed" spell
+        self.visa_spell_since = 0.0
         self._wake = threading.Event()
         self.stop_reason: str | None = None
         self.interrupted = False
@@ -226,6 +233,29 @@ class Runner:
         if url not in self.dead:
             self.dead[url] = error
             self.echo(f"Endpoint {url} is not answering; not using it again this run: {error}")
+
+    def wait_for_visas(self, error: str) -> None:
+        """API v2 could not confirm the visas in time: wait, then let the caller retry.
+
+        A spell is run-wide: it lasts until any call gets through (`visas_confirmed`), and
+        the wait grows with each failed retry, as `backoff` does.
+        """
+        if self.visa_spell_failures == 0:
+            self.visa_spell_since = time.monotonic()
+            self.echo(f"The server could not confirm the visas; waiting it out: {error}")
+        limit = self.config.auth_wait_max_hours
+        if time.monotonic() - self.visa_spell_since >= limit * 3600:
+            raise Fatal(
+                ErrorKind.AUTH_UNAVAILABLE,
+                f"{error} (still failing after AUTH_WAIT_MAX_HOURS={limit:g} h)",
+            )
+        self.visa_spell_failures += 1
+        self.backoff(self.visa_spell_failures)
+
+    def visas_confirmed(self) -> None:
+        if self.visa_spell_failures:
+            self.echo(f"Visas confirmed again after {self.visa_spell_failures} failed call(s)")
+            self.visa_spell_failures = 0
 
     def backoff(self, failures: int) -> None:
         """Exponential backoff, capped at MAX_SLEEP and at the runtime cap."""
@@ -367,16 +397,22 @@ class Runner:
         for url in urls:
             if url in self.dead:
                 continue
-            for attempt in range(1, self.config.listing_attempts + 1):
+            attempt = 1
+            while attempt <= self.config.listing_attempts:
                 result = call(url)
                 note(url, attempt, result)
                 self.check_stop(result)
                 if result.ok:
+                    self.visas_confirmed()
                     listed.url, listed.result = url, result
                     return listed
                 raise_if_fatal(result)
                 kind = classify(result.output)
                 error = last_error_line(result.output)
+                if kind is ErrorKind.AUTH_UNAVAILABLE:
+                    self.wait_for_visas(error)  # uses up no attempt: the server's fault
+                    continue
+                attempt += 1
                 if kind is ErrorKind.ENDPOINT_DEAD:
                     self.mark_dead(url, error)
                     break
@@ -384,8 +420,8 @@ class Runner:
                     listed.not_found.append(f"{url}: {error}")
                     break
                 listed.errors.append(f"{url}: {error}")
-                if attempt < self.config.listing_attempts:
-                    self.backoff(attempt)
+                if attempt <= self.config.listing_attempts:
+                    self.backoff(attempt - 1)
         return listed
 
 
@@ -615,10 +651,16 @@ class DatasetJob:
             if any(after[f.remote_path].state == DONE for f in batch):
                 consecutive_failures = 0
                 self.delivered.add(self.url)
+                self.runner.visas_confirmed()  # this call got through the visa check
             if result.ok:
+                self.runner.visas_confirmed()
                 continue
             error = last_error_line(result.output)
             kind = classify(result.output)
+            if kind is ErrorKind.AUTH_UNAVAILABLE:
+                # The server's visa check, not the file or the dataset: no blame, no count.
+                self.runner.wait_for_visas(error)
+                continue
             if kind is ErrorKind.ENDPOINT_DEAD or (
                 kind is ErrorKind.WRONG_ENDPOINT
                 and self.url not in self.delivered
